@@ -29,22 +29,28 @@ final class Editor {
     @Override public void annotate(PsiElement element, AnnotationHolder holder) {
       if (!(element instanceof PsiPlainText) || !isIndexIgnore(element.getContainingFile())) return;
       String text = element.getText();
+      boolean standard = IndexIgnore.ANALYSIS_IGNORE.equals(element.getContainingFile().getName());
       int start = 0;
       while (start <= text.length()) {
         int end = text.indexOf('\n', start);
         if (end < 0) end = text.length();
-        line(text.substring(start, end), element.getTextRange().getStartOffset() + start, holder);
+        line(text.substring(start, end), element.getTextRange().getStartOffset() + start, standard, holder);
         start = end + 1;
       }
     }
 
-    private static void line(String line, int offset, AnnotationHolder holder) {
+    private static void line(String line, int offset, boolean standard, AnnotationHolder holder) {
       String t = line.stripTrailing();
       if (t.isEmpty()) return;
       if (t.startsWith("#")) {
         holder.newSilentAnnotation(HighlightSeverity.INFORMATION).range(new TextRange(offset, offset + t.length()))
             .textAttributes(DefaultLanguageHighlighterColors.LINE_COMMENT).create();
         return;
+      }
+      if (standard && !IgnoreRules.portable(t)) {
+        holder.newAnnotation(HighlightSeverity.WEAK_WARNING, "The IDE's own .analysisignore support skips '!', '[..]'"
+                + " and '\\' lines; put this line in your personal rules (Tools | Index Ignore) or .indexignore")
+            .range(new TextRange(offset, offset + t.length())).create();
       }
       if (t.startsWith("!")) {
         holder.newSilentAnnotation(HighlightSeverity.INFORMATION).range(new TextRange(offset, offset + 1))

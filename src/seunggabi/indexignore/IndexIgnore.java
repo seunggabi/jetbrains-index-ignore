@@ -17,6 +17,7 @@ import com.intellij.openapi.fileTypes.FileTypeManager;
 import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.project.ProjectManager;
 import com.intellij.openapi.project.ProjectUtil;
 import com.intellij.openapi.project.RootsChangeRescanningInfo;
 import com.intellij.openapi.roots.ContentEntry;
@@ -26,6 +27,7 @@ import com.intellij.openapi.roots.ModuleRootModificationUtil;
 import com.intellij.openapi.roots.ex.ProjectRootManagerEx;
 import com.intellij.openapi.util.Computable;
 import com.intellij.openapi.util.EmptyRunnable;
+import com.intellij.openapi.util.registry.Registry;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VfsUtil;
 import com.intellij.openapi.vfs.VfsUtilCore;
@@ -58,7 +60,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Per-project engine. Reads {@code .analysisignore} and {@code .indexignore} from the project folder, finds the folders
+ * Per-project engine. Reads {@code .analysisignore} (unless the IDE's own support is on), the older
+ * {@code .indexignore} and the personal rules kept in the IDE settings, finds the folders
  * they match and reports them to IntelliJ through {@link ExcludePolicy}: nothing is written to {@code .iml}, and
  * exclusions made by hand are never touched. The set is kept in {@link PropertiesComponent} so it applies from the
  * first moment the project opens.
@@ -66,10 +69,14 @@ import java.util.concurrent.TimeUnit;
 @Service(Service.Level.PROJECT)
 public final class IndexIgnore implements Disposable {
   static final String FILE_NAME = ".indexignore";
-  /** IntelliJ's own upcoming file (IJPL-252267), read too so a project can move to it without changes. */
+  /** The platform's own file (IJPL-252267). New files are written here; the IDE reads it itself when {@link #BUILT_IN} is on. */
   static final String ANALYSIS_IGNORE = ".analysisignore";
   static final List<String> FILE_NAMES = List.of(ANALYSIS_IGNORE, FILE_NAME);
   static final String GROUP = "Index Ignore";
+  /** Registry key of the built-in {@code .analysisignore} support (2026.3+, off by default, needs a restart). */
+  static final String BUILT_IN = "ide.analysisignore.file.enabled";
+  /** App-level: rules of this user for every project, never written into a project. */
+  static final String PERSONAL = "indexignore.personal";
   /** 0.1.0 wrote exclusions into module roots; they are moved out once. */
   private static final String LEGACY_OURS = "indexignore.excluded";
   private static final String URLS = "indexignore.urls";
@@ -82,8 +89,10 @@ public final class IndexIgnore implements Disposable {
   static final Set<String> NEVER = Set.of("node_modules", "build", "out", "target", ".venv", "venv", ".git", ".idea",
       ".gradle", ".mvn", "src");
   /** Offered in the default file when such a folder exists. */
-  static final List<String> SAFE = List.of(".omc", ".claude", "dist", "coverage", ".next", ".nuxt", ".turbo", ".cache",
+  static final List<String> SAFE = List.of(".omc", ".claude", ".cursor", "dist", "coverage", ".next", ".nuxt", ".turbo", ".cache",
       ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__", "logs", "tmp");
+  /** Folders of one person's AI tools: offered as personal rules, so teammates who don't use them get nothing. */
+  static final Set<String> TOOLS = Set.of(".omc", ".claude", ".cursor");
 
   /** One line proposed for a new {@code .indexignore}, with the folders it would match. */
   record Candidate(String entry, List<String> matches, String source, boolean safe) {}
@@ -122,9 +131,29 @@ public final class IndexIgnore implements Disposable {
     return dir == null ? null : dir.toNioPath();
   }
 
+  /** The file to open or create: {@code .analysisignore}, or {@code .indexignore} when only that one exists. */
   Path file() {
     Path b = base();
-    return b == null ? null : b.resolve(FILE_NAME);
+    if (b == null) return null;
+    Path legacy = b.resolve(FILE_NAME), standard = b.resolve(ANALYSIS_IGNORE);
+    return Files.isRegularFile(legacy) && !Files.isRegularFile(standard) ? legacy : standard;
+  }
+
+  /** Whether the IDE reads {@code .analysisignore} itself; then the plugin leaves that file to it. */
+  static boolean builtIn() {
+    return Registry.is(BUILT_IN, false);
+  }
+
+  static String personal() {
+    return PropertiesComponent.getInstance().getValue(PERSONAL, "");
+  }
+
+  /** Saves the personal rules and applies them in every open project but {@code skip}. */
+  static void setPersonal(String text, Project skip) {
+    PropertiesComponent.getInstance().setValue(PERSONAL, text.strip(), "");
+    for (Project p : ProjectManager.getInstance().getOpenProjects()) {
+      if (!p.isDisposed() && p != skip) get(p).refresh();
+    }
   }
 
   boolean anyFile() {
@@ -151,14 +180,26 @@ public final class IndexIgnore implements Disposable {
     }
   }
 
-  /** Both files in one rule list, .analysisignore first, so .indexignore can override it with {@code !}. */
+  /**
+   * One rule list: {@code .analysisignore} (skipped when the IDE handles it), {@code .indexignore}, then the personal
+   * rules, so later lines can re-include with {@code !}.
+   */
   private String combined() {
     StringBuilder b = new StringBuilder();
     for (String n : FILE_NAMES) {
       String t = texts.get(n);
-      if (t != null) b.append(t).append('\n');
+      if (t != null && !(n.equals(ANALYSIS_IGNORE) && builtIn())) b.append(t).append('\n');
     }
-    return b.toString();
+    return b.append(personal()).append('\n').toString();
+  }
+
+  /** Re-reads everything and applies it (personal rules changed). */
+  void refresh() {
+    ApplicationManager.getApplication().executeOnPooledThread(() -> {
+      lastHandled = null;
+      readAll();
+      update(true);
+    });
   }
 
   // ---- startup and listening ---------------------------------------------------------------------------------------
@@ -186,9 +227,8 @@ public final class IndexIgnore implements Disposable {
     }, this);
     migrateFromModuleRoots();
     readAll();
-    if (!texts.isEmpty() || !excluded.isEmpty()) {
-      update(false);
-    } else if (!PropertiesComponent.getInstance(project).getBoolean(OFFERED)) {
+    if (!texts.isEmpty() || !personal().isEmpty() || !excluded.isEmpty()) update(false);
+    if (texts.isEmpty() && !PropertiesComponent.getInstance(project).getBoolean(OFFERED)) {
       List<Candidate> candidates = candidates();
       if (candidates.stream().anyMatch(Candidate::safe)) {
         ApplicationManager.getApplication().invokeLater(() -> offerDefault(candidates), project.getDisposed());
@@ -408,12 +448,13 @@ public final class IndexIgnore implements Disposable {
     Path base = base();
     if (base == null) return List.of();
     Map<String, List<String>> byName = new LinkedHashMap<>();
+    Set<String> mine = personalLines();
     List<String> allDirs = new ArrayList<>();
     walk(base, (rel, url) -> {
       String name = rel.substring(rel.lastIndexOf('/') + 1);
       if (NEVER.contains(name)) return false;
       allDirs.add(rel);
-      if (SAFE.contains(name)) {
+      if (SAFE.contains(name) && !mine.contains(name + "/")) {
         byName.computeIfAbsent(name, k -> new ArrayList<>()).add(rel);
         return false;
       }
@@ -423,6 +464,10 @@ public final class IndexIgnore implements Disposable {
     for (String name : SAFE) {
       List<String> found = byName.get(name);
       if (found == null) continue;
+      if (TOOLS.contains(name)) { // personal rules apply in every project, so they match the name at any depth
+        out.put(name + "/", new Candidate(name + "/", found, PERSONAL_SOURCE, true));
+        continue;
+      }
       // a name found only at the top is written root-relative, so a same-named folder deeper down stays indexed
       String entry = found.size() == 1 && found.get(0).equals(name) ? "/" + name + "/" : name + "/";
       out.put(entry, new Candidate(entry, found, "default", true));
@@ -433,14 +478,14 @@ public final class IndexIgnore implements Disposable {
       if (!url.startsWith(baseUrl + "/")) continue;
       String rel = url.substring(baseUrl.length() + 1);
       String entry = "/" + rel + "/";
-      if (!out.containsKey(entry) && Files.isDirectory(base.resolve(rel))) {
+      if (IgnoreRules.portable(entry) && !out.containsKey(entry) && Files.isDirectory(base.resolve(rel))) {
         out.put(entry, new Candidate(entry, List.of(rel), "excluded now", true));
       }
     }
     String gitignore = readText(base.resolve(".gitignore"));
     if (gitignore != null) {
       for (IgnoreRules.Rule rule : IgnoreRules.parse(gitignore).rules()) {
-        if (rule.negated()) continue;
+        if (rule.negated() || !IgnoreRules.portable(rule.line())) continue;
         String last = rule.pattern().substring(rule.pattern().lastIndexOf('/') + 1);
         if (NEVER.contains(last)) continue;
         IgnoreRules one = IgnoreRules.parse(rule.line());
@@ -451,7 +496,8 @@ public final class IndexIgnore implements Disposable {
         if (matches.isEmpty() || matches.stream().anyMatch(m -> NEVER.contains(m.substring(m.lastIndexOf('/') + 1)))) continue;
         String entry = rule.line().trim();
         Candidate same = out.values().stream()
-            .filter(c -> c.safe() && c.matches().equals(matches)).findFirst().orElse(null);
+            .filter(c -> c.safe() && !c.source().equals(PERSONAL_SOURCE) && c.matches().equals(matches))
+            .findFirst().orElse(null);
         if (same != null) {
           out.put(same.entry(), new Candidate(same.entry(), same.matches(), ".gitignore", true));
         } else if (!out.containsKey(entry)) {
@@ -462,11 +508,17 @@ public final class IndexIgnore implements Disposable {
     return new ArrayList<>(out.values());
   }
 
+  static final String PERSONAL_SOURCE = "personal (not committed)";
+
+  private static Set<String> personalLines() {
+    return Set.copyOf(List.of(personal().split("\\R")));
+  }
+
   static String defaultText(Collection<String> entries) {
     StringBuilder b = new StringBuilder()
-        .append("# Folders IntelliJ should not index, in .gitignore syntax (plugin: Index Ignore).\n")
-        .append("# Matching folders are excluded; changes apply 1 second after you stop typing.\n")
-        .append("# Keep node_modules, build/out/target and .venv indexed: build tools and SDKs need them.\n\n");
+        .append("# Folders the IDE should not index or analyze, in .gitignore syntax.\n")
+        .append("# Read by JetBrains IDEs 2026.3+ (registry ide.analysisignore.file.enabled, IJPL-252267)\n")
+        .append("# and by the Index Ignore plugin. Keep node_modules, build/out/target and .venv indexed.\n\n");
     for (String e : entries) b.append(e).append('\n');
     return b.toString();
   }
@@ -477,7 +529,7 @@ public final class IndexIgnore implements Disposable {
     PropertiesComponent.getInstance(project).setValue(OFFERED, true);
     long safe = candidates.stream().filter(Candidate::safe).count();
     Notification n = new Notification(GROUP, "Exclude tool folders from indexing?",
-        "No " + FILE_NAME + " here yet. " + safe + " folder" + (safe == 1 ? "" : "s")
+        "No " + ANALYSIS_IGNORE + " here yet. " + safe + " folder" + (safe == 1 ? "" : "s")
             + " (" + String.join(", ", candidates.stream().filter(Candidate::safe).map(Candidate::entry).limit(4).toList())
             + (safe > 4 ? ", …" : "") + ") could be left out of the index.",
         NotificationType.INFORMATION);
@@ -488,7 +540,10 @@ public final class IndexIgnore implements Disposable {
     n.notify(project);
   }
 
-  /** Shows the candidates, writes the chosen ones to a new {@code .indexignore} and applies it. */
+  /**
+   * Shows the candidates; checked tool folders go to the personal rules, the rest to a new {@code .analysisignore}
+   * (when any), then applies.
+   */
   void createDefault(List<Candidate> candidates) {
     List<PreviewDialog.Row> rows = new ArrayList<>();
     for (Candidate c : candidates) {
@@ -497,25 +552,34 @@ public final class IndexIgnore implements Disposable {
               + (c.matches().size() > 3 ? ", …" : "");
       rows.add(new PreviewDialog.Row(c.safe(), c.entry(), m, c.source()));
     }
-    PreviewDialog d = new PreviewDialog(project, "Create " + FILE_NAME,
-        "Checked lines go into " + FILE_NAME + " in the project folder; the folders they match are excluded from indexing.",
+    PreviewDialog d = new PreviewDialog(project, "Create " + ANALYSIS_IGNORE,
+        "Checked lines go into " + ANALYSIS_IGNORE + " (committed, for the team), personal ones into your IDE settings"
+            + " (every project, never committed). The folders they match are excluded from indexing.",
         new String[]{"Line", "Matches", "Source"}, rows, "Create and Apply");
     if (!d.showAndGet()) return;
-    String text = defaultText(d.checked().stream().map(PreviewDialog.Row::first).toList());
-    writeFile(text);
+    List<String> team = new ArrayList<>(), mine = new ArrayList<>();
+    for (PreviewDialog.Row r : d.checked()) (r.source().equals(PERSONAL_SOURCE) ? mine : team).add(r.first());
+    if (!mine.isEmpty()) {
+      Set<String> all = new LinkedHashSet<>(List.of(personal().split("\\R")));
+      all.addAll(mine);
+      all.remove("");
+      setPersonal(String.join("\n", all), project);
+    }
+    if (!team.isEmpty()) writeFile(defaultText(team));
     applyNow();
   }
 
   void writeFile(String text) {
     Path f = file();
     if (f == null) return;
-    texts.put(FILE_NAME, text);
+    String name = f.getFileName().toString();
+    texts.put(name, text);
     VirtualFile dir = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(f.getParent());
     if (dir == null) return;
-    WriteCommandAction.runWriteCommandAction(project, "Create " + FILE_NAME, null, () -> {
+    WriteCommandAction.runWriteCommandAction(project, "Create " + name, null, () -> {
       try {
-        VirtualFile vf = dir.findChild(FILE_NAME);
-        if (vf == null) vf = dir.createChildData(this, FILE_NAME);
+        VirtualFile vf = dir.findChild(name);
+        if (vf == null) vf = dir.createChildData(this, name);
         VfsUtil.saveText(vf, text);
       } catch (IOException e) {
         LOG.warn(e);

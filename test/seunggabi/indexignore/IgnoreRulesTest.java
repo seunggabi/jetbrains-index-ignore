@@ -5,6 +5,14 @@ public final class IgnoreRulesTest {
   private static int passed;
 
   public static void main(String[] args) {
+    // lines written to .analysisignore must mean the same to the IDE's own reader
+    check(IgnoreRules.portable("dist/"), "plain folder portable");
+    check(IgnoreRules.portable("/logs/"), "anchored folder portable");
+    check(IgnoreRules.portable("**/__snapshots__/"), "double star portable");
+    check(!IgnoreRules.portable("!keep/"), "negation not portable");
+    check(!IgnoreRules.portable("log[0-9]/"), "class not portable");
+    check(!IgnoreRules.portable("\\#notes/"), "escape not portable");
+
     // basics: name at any depth, dir-only, comments, blank lines
     IgnoreRules r = IgnoreRules.parse("# comment\n\ndist/\n.omc\n");
     yes(r, "dist", true);

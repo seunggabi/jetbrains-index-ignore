@@ -1,27 +1,33 @@
 <idea-plugin>
   <id>seunggabi.index-ignore</id>
   <name>Index Ignore</name>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <vendor url="https://github.com/seunggabi/jetbrains-index-ignore">seunggabi</vendor>
   <idea-version since-build="253"/>
   <description><![CDATA[
-    A <code>.indexignore</code> file in the project folder, written in <code>.gitignore</code> syntax,
-    decides which folders the IDE leaves out of indexing. Works in every JetBrains IDE (IntelliJ IDEA, WebStorm, PyCharm, GoLand, PhpStorm, Rider, CLion…).
+    Use <code>.analysisignore</code> today, and keep your own tool folders out of indexing without committing anything.
+    Works in every JetBrains IDE (IntelliJ IDEA, WebStorm, PyCharm, GoLand, PhpStorm, Rider, CLion…).
     <ul>
-      <li>Matching folders are excluded from indexing, search and Go to File, like <em>Mark Directory as → Excluded</em>, but nothing is written to <code>.iml</code>.</li>
-      <li>Also reads <code>.analysisignore</code>, the file the JetBrains platform itself is adding (IJPL-252267), so moving to the built-in support later needs no changes.</li>
-      <li>Syntax: <code>#</code> comments, trailing <code>/</code> for folders, <code>*</code>, <code>?</code>, <code>[a-z]</code>, <code>**</code>, leading <code>/</code> for the project folder, <code>!</code> to re-include.</li>
-      <li>Applied automatically: 1 second after you stop typing in <code>.indexignore</code> (saved or not), when it changes on disk (git checkout), when the project opens, and when a matching folder is created. A notification tells what changed.</li>
-      <li>Removing a line indexes that folder again. Exclusions you made by hand are never touched; <code>!</code> negation and <code>[a-z]</code> classes work too.</li>
-      <li>No file yet: one notification offers a default file with tool folders that exist here
-          (<code>.omc</code>, <code>.claude</code>, <code>dist</code>, <code>coverage</code>, <code>.next</code>, caches, <code>logs</code>, <code>tmp</code>…)
-          and matching <code>.gitignore</code> lines. <code>node_modules</code>, <code>build</code>/<code>out</code>/<code>target</code> and <code>.venv</code> are never suggested.</li>
-      <li>Folders created later (say <code>dist/</code> after a build) are excluded as soon as they appear.</li>
+      <li><b>Team rules</b> go in <code>.analysisignore</code>, the file the JetBrains platform itself reads from 2026.3
+          (IJPL-252267). The built-in support is off by default (registry <code>ide.analysisignore.file.enabled</code>);
+          this plugin applies the file until it is on, and on older IDEs. Teammates without the plugin or the registry key see no effect.</li>
+      <li><b>Personal rules</b> live in your IDE settings, apply to every project and are never committed:
+          the place for <code>.claude/</code>, <code>.cursor/</code> or <code>.omc/</code> folders only you have.</li>
+      <li>When the built-in support is on, the plugin leaves <code>.analysisignore</code> to the IDE and keeps applying the personal rules
+          and the older <code>.indexignore</code>. Tools → Index Ignore → Use Built-in .analysisignore Support turns it on.</li>
+      <li>Matching folders are excluded from indexing, search and Go to File, like <em>Mark Directory as → Excluded</em>, but nothing is written to <code>.iml</code>.
+          Hand-made exclusions are never touched; removing a line indexes the folder again.</li>
+      <li>Syntax: <code>.gitignore</code> style. The IDE's own reader skips <code>!</code>, <code>[a-z]</code> and <code>\</code> lines, so the editor warns about them in
+          <code>.analysisignore</code>; they work in personal rules and <code>.indexignore</code>.</li>
+      <li>Applied automatically: 1 second after you stop typing (saved or not), on disk changes (git checkout), when the project opens,
+          and when a matching folder is created (say <code>dist/</code> after a build).</li>
+      <li>No file yet: one notification offers a file with folders that exist here (<code>dist</code>, <code>coverage</code>, <code>.next</code>, caches,
+          <code>logs</code>, <code>tmp</code>…) and matching <code>.gitignore</code> lines, with AI tool folders as personal rules.
+          <code>node_modules</code>, <code>build</code>/<code>out</code>/<code>target</code> and <code>.venv</code> are never suggested.</li>
       <li>Editor help: comment highlighting, folder completion (Ctrl+Space), warnings for folders tools need indexed.</li>
-      <li>Tools → Index Ignore: apply now, or create / open the file. Folders not matched are left as they are: hand-made exclusions and build-tool settings stay.</li>
     </ul>
   ]]></description>
-  <change-notes><![CDATA[0.2.0 — no more .iml changes: folders are excluded through an exclude policy (0.1.0 entries are moved over automatically); reads .analysisignore too; a matched folder that is deleted and comes back stays excluded.<br>0.1.0 — first release: .indexignore applied automatically as excluded folders, default file from safe candidates and .gitignore, folder completion and highlighting.]]></change-notes>
+  <change-notes><![CDATA[0.3.0 — new files are .analysisignore, the platform's own format (.indexignore still works); personal rules kept in the IDE settings for every project, never committed (AI tool folders are offered there); the plugin steps back for .analysisignore when the IDE's built-in support is on, with an action to turn it on; warnings for lines the built-in reader skips.<br>0.2.0 — no more .iml changes: folders are excluded through an exclude policy (0.1.0 entries are moved over automatically); reads .analysisignore too; a matched folder that is deleted and comes back stays excluded.<br>0.1.0 — first release: .indexignore applied automatically as excluded folders, default file from safe candidates and .gitignore, folder completion and highlighting.]]></change-notes>
   <depends>com.intellij.modules.platform</depends>
   <extensions defaultExtensionNs="com.intellij">
     <postStartupActivity implementation="seunggabi.indexignore.Startup"/>
@@ -34,10 +40,14 @@
   <actions>
     <group id="seunggabi.indexignore.Group" text="Index Ignore" popup="true">
       <add-to-group group-id="ToolsMenu" anchor="last"/>
-      <action id="seunggabi.indexignore.Apply" class="seunggabi.indexignore.Actions$Apply" text="Apply .indexignore Now"
-              description="Exclude the folders .indexignore matches now"/>
-      <action id="seunggabi.indexignore.Create" class="seunggabi.indexignore.Actions$Create" text="Create or Open .indexignore"
-              description="Open .indexignore, or create one from safe defaults"/>
+      <action id="seunggabi.indexignore.Apply" class="seunggabi.indexignore.Actions$Apply" text="Apply Now"
+              description="Exclude the folders the rules match now"/>
+      <action id="seunggabi.indexignore.Create" class="seunggabi.indexignore.Actions$Create" text="Create or Open .analysisignore"
+              description="Open .analysisignore, or create one from safe defaults"/>
+      <action id="seunggabi.indexignore.Personal" class="seunggabi.indexignore.Actions$Personal" text="Edit Personal Rules…"
+              description="Folders to leave out of indexing in every project, kept in the IDE settings and never committed"/>
+      <action id="seunggabi.indexignore.UseBuiltIn" class="seunggabi.indexignore.Actions$UseBuiltIn"
+              text="Use Built-in .analysisignore Support…" description="Turn on the IDE's own .analysisignore support and restart"/>
     </group>
   </actions>
 </idea-plugin>
