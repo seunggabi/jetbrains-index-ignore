@@ -42,6 +42,15 @@ public final class IgnoreRules {
     return new IgnoreRules(List.copyOf(out));
   }
 
+  /**
+   * Whether the line means the same to the IDE's own {@code .analysisignore} reader (2026.3), which drops {@code !}
+   * negation, {@code [..]} classes and backslash escapes. Only such lines are written to {@code .analysisignore}.
+   */
+  static boolean portable(String line) {
+    String t = line.trim();
+    return !t.startsWith("!") && t.indexOf('[') < 0 && t.indexOf('\\') < 0;
+  }
+
   static Rule parseLine(String raw, int lineNumber) {
     String s = stripTrailingSpaces(raw);
     if (s.isEmpty() || s.startsWith("#")) return null;
